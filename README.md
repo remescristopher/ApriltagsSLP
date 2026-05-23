@@ -1,0 +1,1 @@
+Se utiliza la librería de pupil-apriltags para detectar los tags, cada uno desencadena una función distinta en el dron, cuando no se detecta un tag, el dron continua avanzando hacia adelante en intervalos de 20 centimetros (el mínimo permitido por la función tello.move) hasta detectar un tag.
