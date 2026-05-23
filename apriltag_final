@@ -1,0 +1,347 @@
+from djitellopy import Tello
+import cv2
+import time
+import pupil_apriltags as apriltag
+import numpy as np
+
+# ====================================
+# TELLO SETUP (SOLO CÁMARA)
+# ====================================
+
+tello = Tello()
+
+print("Connecting...")
+tello.connect()
+
+print("Battery:", tello.get_battery(), "%")
+
+tello.streamon()
+time.sleep(2)
+# ====================================
+# TAKEOFF
+# ====================================
+
+print("Takeoff...")
+
+tello.takeoff()
+
+time.sleep(2)
+
+# ====================================
+# ASCEND ~40 CM
+# ====================================
+
+print("Setting height..")
+
+start_up = time.time()
+
+time.sleep(0.8)
+while tello.get_height() >=40: 
+    tello.move_down(20)
+    time.sleep(0.3)
+
+
+
+# ====================================
+# PID HOVER FOR 20 SECONDS
+# ====================================
+
+print("Hovering for 8 seconds...")
+
+# PID gains
+Kp = 0.15
+Ki = 0.0
+Kd = 0.08
+
+# PID variables
+previous_error = 0
+integral = 0
+
+# Frame center
+TARGET_X = 480 // 2
+
+# Deadzone
+DEADZONE = 25
+
+hover_start = time.time()
+
+while time.time() - hover_start < 8:
+
+    frame = tello.get_frame_read().frame
+
+    if frame is None:
+        continue
+
+    # Resize frame
+    frame = cv2.resize(frame, (480, 360))
+
+    # Convert to grayscale
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+    # Blur image
+    gray = cv2.GaussianBlur(gray, (9, 9), 0)
+
+    # Detect features
+    corners = cv2.goodFeaturesToTrack(
+        gray,
+        maxCorners=20,
+        qualityLevel=0.05,
+        minDistance=40
+    )
+
+    yaw_speed = 0
+
+    if corners is not None:
+
+        corners = np.int8(corners)
+
+        # Obtener promedio de todos los puntos
+        x_avg = int(np.mean(corners[:, 0, 0]))
+        y_avg = int(np.mean(corners[:, 0, 1]))
+
+        # Error respecto al centro
+        error = x_avg - TARGET_X
+
+        # Deadzone
+        if abs(error) < DEADZONE:
+            error = 0
+
+        integral += error
+        derivative = error - previous_error
+
+        output = (
+            Kp * error +
+            Ki * integral +
+            Kd * derivative
+        )
+
+        previous_error = error
+
+        # Limitar velocidad
+        yaw_speed = int(
+            max(min(output, 4), -4)
+        )
+
+        # Dibujar puntos
+        for corner in corners:
+            x, y = corner.ravel()
+
+            cv2.circle(
+                frame,
+                (x, y),
+                3,
+                (0, 255, 0),
+                -1
+            )
+
+        # Dibujar punto promedio
+        cv2.circle(
+            frame,
+            (x_avg, y_avg),
+            8,
+            (0, 0, 255),
+            -1
+        )
+
+    # Hover estable
+    if yaw_speed > 5:
+        tello.rotate_clockwise(10)
+
+    elif yaw_speed < -5:
+        tello.rotate_counter_clockwise(10)
+
+    cv2.imshow("Hover PID", frame)
+
+    if cv2.waitKey(1) & 0xFF == ord('q'):
+        break
+
+
+    time.sleep(0.05)
+
+tello.streamoff()
+cv2.destroyAllWindows()
+
+
+
+# ====================================
+# APRILTAG DETECTOR
+# ====================================
+
+detector = apriltag.Detector(
+    families="tag25h9"
+)
+
+VALID_IDS = list(range(12))
+
+# Control para no spamear mensajes
+last_action_time = 0
+cooldown = 2  # segundos
+
+# ====================================
+# FUNCTIONS
+# ====================================
+
+def action(state):
+    match state:
+        case "Fin del vuelo": 
+            tello.land()
+            return True
+        case "Avanzar":
+            return True
+        case "Giro 360":
+            tello.rotate_clockwise(360)
+            return True
+        case "Giro 180":
+            tello.rotate_clockwise(180)
+            return True
+        case "Giro 90":
+            tello.rotate_clockwise(90)
+            return True
+        case "Girar derecha":
+            tello.rotate_clockwise(90)
+            return True
+        case "Girar izquierda":
+            tello.rotate_counter_clockwise(90)
+            return True
+        case _:
+            return False
+
+
+# ====================================
+# DETECTION LOOP
+# ====================================
+
+print("Detecting AprilTags 0-11...")
+tello.streamon()
+time.sleep(1)
+
+while True:
+    tello.move_forward(20)
+    i = 0
+    while i in range(10):
+        #Lee 10 frames y si no detecta un apriltag en ese tiempo, asume que no hay 
+        #Si si detecta, realiza la acción correspondiente y sale del loop
+
+        frame = tello.get_frame_read().frame
+        #Corrige el espejeado
+        frame = cv2.flip(frame, 0)
+        #frame=frame[280:655,171:548,:].copy()
+
+        if frame is None: 
+            continue
+
+        gray = cv2.cvtColor(
+            frame,
+            cv2.COLOR_BGR2GRAY
+        )
+
+        tags = detector.detect(gray)
+
+        loop=False
+
+        for tag in tags:
+
+            tag_id = tag.tag_id
+
+            if tag_id not in VALID_IDS:
+                continue
+
+            corners = tag.corners.astype(int)
+
+            # Dibujar cuadro
+            for i in range(4):
+                pt1 = tuple(corners[i])
+                pt2 = tuple(corners[(i + 1) % 4])
+
+                cv2.line(frame, pt1, pt2, (0, 255, 0), 2)
+
+            # Centro
+            center = (
+                int(tag.center[0]),
+                int(tag.center[1])
+            )
+
+            cv2.circle(frame, center, 5, (0, 0, 255), -1)
+
+            # ====================================
+            # ACCIONES (SOLO TEXTO)
+            # ====================================
+
+            current_time = time.time()
+
+            if current_time - last_action_time < cooldown:
+                continue
+
+            action_text = ""
+
+            if tag_id == 1 or tag_id == 9:
+                action_text = "Fin del vuelo"
+
+            elif tag_id == 2 or tag_id == 11:
+                action_text = "Avanzar"
+
+            elif tag_id == 3 or tag_id == 0:
+                action_text = "Giro 360"
+
+            elif tag_id == 4:
+                action_text = "Giro 180"
+
+            elif tag_id == 5 or tag_id == 8:
+                action_text = "Girar izquierda"
+
+            elif tag_id == 6:
+                action_text = "Giro 90"
+
+            elif tag_id == 7 or tag_id == 10:
+                action_text = "Girar derecha"
+
+            loop=action(action_text)
+
+            print(f"ID {tag_id}: {action_text}")
+
+            # Mostrar acción en pantalla
+            cv2.putText(
+                frame,
+                action_text,
+                (center[0] - 50, center[1] + 40),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (0, 255, 255),
+                2
+            )
+
+            last_action_time = current_time
+
+            # Mostrar ID también
+            cv2.putText(
+                frame,
+                f"ID: {tag_id}",
+                (center[0] - 20, center[1] - 20),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (255, 0, 0),
+                2
+            )
+
+
+        cv2.imshow("AprilTag Detection", frame)
+    
+
+        time.sleep(0.3)
+        if cv2.waitKey(1) & 0xFF == ord('q') or loop==True:
+            i=11  
+        else:
+            i+=1
+
+    if cv2.waitKey(1) & 0xFF == ord('q'):
+        break  
+
+# ====================================
+# CLOSE EVERYTHING
+# ====================================
+tello.land()
+tello.streamoff()
+cv2.destroyAllWindows()
+tello.end()
+
+print("Program closed")
